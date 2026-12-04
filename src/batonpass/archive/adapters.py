@@ -857,7 +857,139 @@ def _dsh_content(content):
     return "\n".join(texts), parts
 
 
-ADAPTERS = {a.name: a for a in (ZCode, Billion, Dsh, DshSessions, Alma, Pinky)}
+class Zhanlu:
+    """Zhanlu 的会话库（~/.local/share/zhanlu/zhanlu.db）。
+
+    表形状和 zcode 同源（OpenCode 系）：session / message / part，
+    正文在 part.data 的 JSON 里，message.data 只有路由元数据。
+    区别只有一个：**没有 sequence 列**，顺序按 time_created 排。
+    """
+
+    name = "zhanlu"
+
+    @staticmethod
+    def detect(conn):
+        t = tables(conn)
+        score, why = 0.0, []
+        if {"session", "message", "part"} <= t:
+            score += 0.4
+        mcols = set(columns(conn, "message"))
+        pcols = set(columns(conn, "part"))
+        if {"session_id", "data"} <= mcols:
+            score += 0.2
+            why.append("message(session_id,data)")
+        if {"session_id", "message_id", "data"} <= pcols:
+            score += 0.35
+            why.append("part(session_id,message_id,data)")
+        if "sequence" in mcols or "sequence" in pcols:
+            score -= 0.35          # 那是 zcode 的形状
+        return max(0.0, min(score, 0.99)), why
+
+    @staticmethod
+    def sessions(conn):
+        out = []
+        for r in conn.execute("SELECT * FROM session ORDER BY time_created"):
+            d = rowdict(r)
+            out.append(dict(
+                source_sid=str(d.get("id")),
+                title=d.get("title"),
+                cwd=d.get("directory") or d.get("path"),
+                created_at=_ts(d.get("time_created")),
+                updated_at=_ts(d.get("time_updated")),
+                project_key=d.get("project_id") or d.get("workspace_id"),
+                project_key_tier=2,
+                forked_from=d.get("parent_id"),
+                artifact_refs=None,
+            ))
+        return out
+
+    @staticmethod
+    def messages(conn, sid):
+        by_msg, dropped = {}, {}
+        for p in conn.execute("SELECT * FROM part WHERE session_id=?", (sid,)):
+            d = rowdict(p)
+            try:
+                obj = json.loads(d["data"])
+            except Exception:
+                continue
+            part = _zcode_part(obj)
+            if part is None:
+                dropped[d["message_id"]] = dropped.get(d["message_id"], 0) + 1
+                continue
+            by_msg.setdefault(d["message_id"], []).append(
+                (int(d.get("time_created") or 0), part))
+
+        seq = 0
+        for r in conn.execute("SELECT * FROM message WHERE session_id=? "
+                              "ORDER BY time_created", (sid,)):
+            d = rowdict(r)
+            try:
+                obj = json.loads(d["data"])
+            except Exception:
+                obj = {}
+            role = str(obj.get("role") or "unknown").lower()
+            if role not in ("user", "assistant", "system"):
+                role = "unknown"
+            parts = [p for _t, p in sorted(by_msg.get(d["id"], []), key=lambda x: x[0]) if p]
+            body = "\n".join(p["text"] for p in parts
+                             if p.get("kind") == "text" and p.get("text"))
+            if not body:
+                summ = obj.get("summary")
+                if isinstance(summ, dict):
+                    body = summ.get("body") or ""
+            yield dict(seq=seq, role=role, text=body, parts=parts,
+                       dropped=dropped.get(d["id"], 0),
+                       ts=_ts(d.get("time_created")),
+                       model=_as_str(obj.get("modelID") or obj.get("model")),
+                       meta={"id": d["id"]})
+            seq += 1
+
+ADAPTERS = {a.name: a for a in (ZCode, Zhanlu, Billion, Dsh, DshSessions, Alma, Pinky)}
+
+
+PLUGIN_DIR = os.path.join(os.path.expanduser("~"), ".batonpass", "adapters")
+
+
+def _load_plugins():
+    """从 ~/.batonpass/adapters/*.py 动态加载第三方适配器。
+
+    插件模块导出 `ADAPTERS = {"名字": 类}`，类需要 name / detect / sessions / messages
+    （目录型再加 kind="dir" / detect_dir）。加载失败只跳过，不影响内置适配器。
+    """
+    import glob as _glob
+    import importlib.util as _ilu
+    if not os.path.isdir(PLUGIN_DIR):
+        return
+    for path in sorted(_glob.glob(os.path.join(PLUGIN_DIR, "*.py"))):
+        base = os.path.basename(path)
+        if base.startswith("_"):
+            continue
+        try:
+            spec = _ilu.spec_from_file_location("bp_plugin_" + base[:-3], path)
+            mod = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        except Exception:
+            continue
+        for key, cls in (getattr(mod, "ADAPTERS", None) or {}).items():
+            if key and cls and key not in ADAPTERS:
+                ADAPTERS[key] = cls
+
+
+def plugin_manifest():
+    """插件声明的新数据位置：{"files": [glob...], "dirs": [{path,adapter,glob}...]}"""
+    import glob as _glob
+    mf = os.path.join(PLUGIN_DIR, "paths.json")
+    try:
+        data = json.load(open(mf, encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"files": [], "dirs": []}
+    if isinstance(data, list):          # 兼容只写一串 glob 的简单写法
+        data = {"files": data}
+    return {"files": list(data.get("files") or []),
+            "dirs": list(data.get("dirs") or [])}
+
+
+_load_plugins()
 # the scanner's names are the ones that matter; these are the obvious aliases
 ADAPTERS["dsh"] = Dsh
 

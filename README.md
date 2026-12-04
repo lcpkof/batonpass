@@ -6,6 +6,7 @@
 [![CI](https://github.com/lcpkof/batonpass/actions/workflows/ci.yml/badge.svg)](https://github.com/lcpkof/batonpass/actions/workflows/ci.yml)
 
 > **Never drop the baton.**
+> [English](README.md) · [简体中文](README.zh-CN.md)
 > Switch machines mid-task — your work picks up exactly where you left it.
 
 You are 3 hours into a task on the Mac mini. You open the laptop. Nothing is there.
@@ -219,7 +220,7 @@ The baton is not stored anywhere. It is computed from an append-only log:
 And `resume` answers the one question a card cannot: is the folder occupied *right now*.
 
 ```
-⚠ dsh 正在这个目录里干活（4 分钟前，设备 c8806d63a6c9），说：「我来写 UI」 — 先 relay 再动手
+⚠ dsh 正在这个目录里干活（4 分钟前，设备 f3a19b0c8d7e），说：「我来写 UI」 — 先 relay 再动手
 ```
 
 That line exists because the expensive failure is not forgetting what you did. It is two
@@ -227,12 +228,68 @@ agents doing the same hour of work in the same directory, and finding out afterw
 
 ---
 
+## Memory: from transcripts to things worth remembering
+
+Sync moves *conversations*. The `mem/` tools distill them into *knowledge* —
+session by session, automatically, with every note traceable back to the
+session, tool, and machine it came from.
+
+```
+python mem/bp-digest.py --daily        # distill: session -> notes (decisions/pitfalls/failures/facts)
+python mem/bp-mem-search.py "windows 定时任务 弹窗"     # retrieve, with full provenance
+python mem/bp-mem-ask.py "之前微信图片粘贴不了怎么解决的"  # RAG: answer + [n] citations
+python mem/bp-mem-search.py --forget   # decay report: 90-day cold memories, superseded
+```
+
+The pipeline, in one line each:
+
+- **digest** — long sessions are split into segments and distilled per-segment
+  (a 40-minute session yields ~100 memory items). Notes are markdown files with
+  frontmatter provenance: `device / tool / source_sid / at / ingested_at`.
+  Markdown is the source of truth; the SQLite index can be rebuilt from it at
+  any time.
+- **search** — jieba tokenization, alias table (`zhanlu ↔ 湛卢`), per-term
+  candidate pools, two-pass IDF scoring (rare discriminating terms win), session
+  title boost, and optional LLM query expansion (`--expand`) that rewrites your
+  question into the vocabulary the notes actually use.
+- **ask** — retrieval → LLM → answer with `[n]` citations and a provenance list.
+  Anti-hallucination is built in: if the memory does not contain the answer,
+  it says so instead of inventing one.
+- **forget** — every retrieval refreshes `hits / last_hit`; 90-day never-hit
+  memories are down-weighted (×0.45), never deleted; superseded conclusions
+  point to their replacement. Nothing is ever destroyed — the markdown notes
+  remain human-readable and git-tracked.
+
+**Measured**: a 20-question golden set (6 categories: temporal, multi-hop,
+knowledge updates, procedural, negative knowledge, cross-machine) scores
+**Recall@5 = 0.85**. The eval harness (`mem/bp-eval.py`) ships with it —
+build your own golden set before trusting any memory system, including this one.
+
+These are plain scripts on purpose: no framework, no vector database, no
+daemon. They run on the same SQLite library `archive` already built, and they
+cost one cheap LLM call per session (~3–10 s on a local gateway).
+
+Prerequisite: the library itself — run `batonpass setup` (or `batonpass archive`)
+first; the scripts read `~/.batonpass/library.db`. `bp-digest.py` and
+`bp-mem-ask.py` also need any OpenAI-compatible chat endpoint: point them at
+yours with `BP_LLM_BASE` / `BP_LLM_MODEL` / `BP_LLM_KEY` (key file fallback:
+`~/.batonpass/llm.key`; `bp-digest.py` takes the same settings from
+`~/.batonpass/memory/config.yaml`).
+
+### A new tool on the machine?
+
+Two roads, both already wired. **Drop a plugin**: a ~30-line Python file in
+`~/.batonpass/adapters/` exporting `ADAPTERS = {"name": cls}` registers itself
+at startup, and a `paths.json` next to it adds scan paths. **Or write nothing**:
+`mem/bp-autoadd.py --daily` walks the usual data directories and registers
+whatever the built-in adapters recognize. Zhanlu (Windows) ships built in.
+
 ## Status
 
 | verb | state |
 |---|---|
 | `discover` | **shipped** — read-only inventory, ~2 s, one HTML page |
-| `archive` | **shipped** — five adapters, replay-safe (re-run adds 0 rows) |
+| `archive` | **shipped** — seven built-in adapters, replay-safe (re-run adds 0 rows) |
 | `sync` | **shipped** — append-only channel, tiered push/pull, replay-safe both ways |
 | `identity` | **shipped** — machine-independent project key, artifact refs, handover cards |
 | `index` · `find` | **shipped** — FTS5 trigram over everything you typed, with time windows |
@@ -454,7 +511,9 @@ refuse gracefully and tell you the one command to run.
 
 ## License
 
-MIT. See [`Acknowledgments`](#acknowledgments).
+MIT. The `mem/` scripts optionally use [`fxsyi/jieba`](https://github.com/fxsyi/jieba)
+(MIT) for Chinese word segmentation — a built-in regex tokenizer takes over when it is
+absent, so it is not a package dependency. See [`Acknowledgments`](#acknowledgments).
 
 ### Acknowledgments
 

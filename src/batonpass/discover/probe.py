@@ -198,11 +198,24 @@ CANDIDATES = [
     "~/Library/Application Support/alma/*.db",
     "~/Library/Application Support/Pinky/*.db",
     "~/.local/share/zhanlu/*.db",
+    "~/AppData/Roaming/zhanlu/**/*.db",
+    "~/AppData/Local/zhanlu/**/*.db",
+    "~/AppData/Roaming/Zhanlu/**/*.db",
+    "~/AppData/Local/Zhanlu/**/*.db",
+    "~/AppData/Roaming/ai.zhanlu/**/*.db",
+    "~/AppData/Local/ai.zhanlu/**/*.db",
     "~/.claude/**/*.db",
     "~/.codex/**/*.db",
     "~/.cursor/**/*.db",
     "~/.config/**/chat*.db",
 ]
+try:                      # 插件声明的新库路径（paths.json），读不到就算了
+    import json as _json_pp
+    _mf = _json_pp.load(open(os.path.join(os.path.expanduser("~"), ".batonpass",
+                                          "adapters", "paths.json"), encoding="utf-8"))
+    CANDIDATES.extend(_mf if isinstance(_mf, list) else (_mf.get("files") or []))
+except Exception:
+    pass
 
 # Directory-shaped sources: not a database, a folder of transcript files.
 # (pattern, adapter, file glob, label) — the adapter reads it, the scanner only
@@ -693,6 +706,34 @@ def not_history_reason(path) -> str:
     return ""
 
 
+def _plugin_manifest():
+    import json as _json
+    mf = os.path.join(os.path.expanduser("~"), ".batonpass", "adapters", "paths.json")
+    try:
+        data = _json.load(open(mf, encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"files": [], "dirs": []}
+    if isinstance(data, list):
+        data = {"files": data}
+    return {"files": list(data.get("files") or []),
+            "dirs": list(data.get("dirs") or [])}
+
+
+def _plugin_dirs():
+    """插件声明的目录型数据源 → [(path, adapter, glob)]"""
+    out = []
+    for ent in _plugin_manifest().get("dirs") or []:
+        try:
+            path = os.path.expanduser(str(ent.get("path") or ""))
+            adapter = str(ent.get("adapter") or "")
+            glob = str(ent.get("glob") or "*.jsonl")
+        except AttributeError:
+            continue
+        if path and adapter:
+            out.append((path, adapter, glob))
+    return out
+
+
 def probe_dir_sources(keep=None, explain: bool = False):
     """Find directory-shaped transcript stores and describe them honestly.
 
@@ -744,6 +785,39 @@ def probe_dir_sources(keep=None, explain: bool = False):
             })
             if explain:
                 print(f"  probe {base}  ({adapter}, {len(files)} files, {human(size)})")
+
+    for pattern, adapter, glob in _plugin_dirs():
+        base = Path(pattern)
+        if not base.is_dir():
+            continue
+        if keep is not None and adapter not in keep:
+            continue
+        try:
+            files = sorted(base.rglob(glob))
+        except OSError:
+            continue
+        if not files:
+            continue
+        size = 0
+        stamps = []
+        for f in files[:2000]:
+            try:
+                size += f.stat().st_size
+                stamps.append(f.stat().st_mtime)
+            except OSError:
+                pass
+        out.append({
+            "kind": "dir", "path": str(base), "size": size, "adapter": adapter,
+            "label": "plugin: %s" % base.name, "confidence": "medium",
+            "detected_by": ["plugin manifest"], "tables": 0, "counters": {},
+            "sessions": len(files), "messages": None, "parts": None,
+            "first": human_ts(min(stamps)) if stamps else None,
+            "last": human_ts(max(stamps)) if stamps else None,
+            "payload_bytes": None, "notes": "declared by plugin", "degradations": [],
+            "role": "transcripts",
+        })
+        if explain:
+            print(f"  probe(plugin) {base}  ({adapter}, {len(files)} files)")
     return out
 
 
